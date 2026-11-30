@@ -1,6 +1,7 @@
 import { Request, Response, NextFunction } from 'express';
 import jwt from 'jsonwebtoken';
 import { authConfig } from '../config/appConfig.js';
+import { pool } from '../config/db.js';
 import { isSuperAdminRole, isClientAdminRole, normalizeAssignedRole } from '../controllers/invitationController.js';
 
 export interface AuthUser {
@@ -28,20 +29,14 @@ declare global {
  * Middleware to authenticate requests using JWT Bearer token
  * Also gracefully supports development x-user-* headers if JWT is not yet attached
  */
-export function authenticateToken(req: Request, res: Response, next: NextFunction): void {
+export async function authenticateToken(req: Request, res: Response, next: NextFunction): Promise<void> {
   const authHeader = req.headers.authorization;
   const token = authHeader && authHeader.startsWith('Bearer ') ? authHeader.split(' ')[1] : null;
 
   if (token) {
+    let decoded: any;
     try {
-      const decoded = jwt.verify(token, authConfig.jwtSecret) as any;
-      const normalizedRole = normalizeAssignedRole(decoded.role || '');
-      req.user = {
-        ...decoded,
-        businessId: decoded.businessId || decoded.business_id || null,
-        role: normalizedRole,
-      };
-      return next();
+      decoded = jwt.verify(token, authConfig.jwtSecret);
     } catch (err: any) {
       console.warn('[Auth Middleware] Invalid or expired JWT token:', err.message);
       res.status(401).json({
@@ -50,6 +45,46 @@ export function authenticateToken(req: Request, res: Response, next: NextFunctio
         code: 'TOKEN_EXPIRED',
       });
       return;
+    }
+
+    try {
+      // Verify that user still exists and is Active in database
+      // If deleted or deactivated, immediately revoke access (e.g. from POS desktop app or web)
+      if (decoded.id) {
+        const userCheck = await pool.query(
+          'SELECT id, role, status, business_id FROM users WHERE id = $1',
+          [decoded.id]
+        );
+
+        if (userCheck.rows.length === 0 || userCheck.rows[0].status !== 'Active') {
+          res.status(401).json({
+            success: false,
+            message: 'User account no longer exists or has been deactivated.',
+            code: 'ACCOUNT_INACTIVE',
+          });
+          return;
+        }
+
+        const dbUser = userCheck.rows[0];
+        const normalizedRole = normalizeAssignedRole(dbUser.role || decoded.role || '');
+        req.user = {
+          ...decoded,
+          role: normalizedRole,
+          businessId: dbUser.business_id || decoded.businessId || decoded.business_id || null,
+        };
+        return next();
+      }
+
+      const normalizedRole = normalizeAssignedRole(decoded.role || '');
+      req.user = {
+        ...decoded,
+        businessId: decoded.businessId || decoded.business_id || null,
+        role: normalizedRole,
+      };
+      return next();
+    } catch (dbErr: any) {
+      console.error('[Auth Middleware] Database verification error:', dbErr);
+      return next(dbErr);
     }
   }
 
@@ -136,7 +171,14 @@ export function enforceBusinessIsolation(req: Request, res: Response, next: Next
 
   // Customer Admin and business employees are strictly bound to their own business
   if (isClientAdminRole(role) || role === 'EMPLOYEE' || role === 'MANAGER' || role === 'CASHIER' || role === 'ACCOUNTANT') {
-    const requestedBusinessId = (req.query.businessId as string) || req.body?.businessId || req.params?.id;
+    // Only treat req.params.id as a business ID if the route itself is a business route (e.g. /api/businesses/:id)
+    // On entity routes (e.g. /api/users/:id or /api/invitations/:id), req.params.id is the entity ID, not a business ID.
+    const isBusinessRoute = Boolean(req.baseUrl && req.baseUrl.includes('business'));
+    const requestedBusinessId =
+      (req.query.businessId as string) ||
+      req.body?.businessId ||
+      req.params?.businessId ||
+      (isBusinessRoute ? req.params?.id : undefined);
 
     if (requestedBusinessId && requestedBusinessId !== 'ALL' && callerBusinessId && requestedBusinessId !== callerBusinessId) {
       res.status(403).json({

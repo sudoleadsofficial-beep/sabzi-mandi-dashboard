@@ -223,13 +223,27 @@ export async function deleteUser(req: Request, res: Response, next: NextFunction
         res.status(403).json({ success: false, message: 'Forbidden: You can only remove employees from your own business.' });
         return;
       }
-      if (isSuperAdminRole(targetUser.role) || isClientAdminRole(targetUser.role)) {
-        res.status(403).json({ success: false, message: 'Forbidden: Customer Admin cannot delete admin accounts.' });
+      if (isSuperAdminRole(targetUser.role)) {
+        res.status(403).json({ success: false, message: 'Forbidden: Cannot delete Super Admin accounts.' });
+        return;
+      }
+      // Protect the primary business owner / Customer Admin created by Super Admin from deletion
+      if (targetUser.role === 'CUSTOMER_ADMIN' && targetUser.created_by_role === 'SUPER_ADMIN') {
+        res.status(403).json({ success: false, message: 'Forbidden: Primary Customer Admin account cannot be deleted.' });
         return;
       }
     }
 
     await pool.query('DELETE FROM users WHERE id = $1', [id]);
+
+    // Also remove any pending or existing invitations for this email in this business
+    // so the employee cannot reactivate or access the POS desktop app via an existing invitation
+    if (targetUser.business_id && targetUser.email) {
+      await pool.query(
+        'DELETE FROM invitations WHERE business_id = $1 AND LOWER(TRIM(email)) = LOWER(TRIM($2))',
+        [targetUser.business_id, targetUser.email]
+      );
+    }
 
     await recordAuditLog({
       actorId: req.user?.id,
